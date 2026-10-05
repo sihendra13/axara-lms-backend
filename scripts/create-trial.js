@@ -1,7 +1,9 @@
 // Buat akun trial untuk calon klien: tenant baru (paket Business, 7 hari) + admin HRD.
 //
 // Pemakaian:
-//   node scripts/create-trial.js "PT Nama Klien" "Nama Admin" admin@klien.com
+//   node scripts/create-trial.js "PT Nama Klien" "Nama Admin" admin@klien.com ["Nama Penanda Tangan" "Jabatan"]
+//
+// Penanda tangan sertifikat opsional — kosong = sertifikat memakai nama admin & jabatan "HR Manager".
 //
 // Password sementara dicetak sekali di terminal — kirimkan ke klien bersama link dashboard.
 require('dotenv').config();
@@ -11,7 +13,7 @@ const { createClient } = require('@supabase/supabase-js');
 const TRIAL_DAYS = 7;
 const TRIAL_PLAN = 'business';
 
-const [companyName, adminName, rawEmail] = process.argv.slice(2);
+const [companyName, adminName, rawEmail, signerName, signerTitle] = process.argv.slice(2);
 if (!companyName || !adminName || !rawEmail) {
   console.error('Pemakaian: node scripts/create-trial.js "PT Nama Klien" "Nama Admin" email@klien.com');
   process.exit(1);
@@ -63,7 +65,11 @@ async function main() {
     if (userError) throw userError;
 
     const { error: settingsError } = await supabase.from('tenant_settings').upsert(
-      { tenant_id: tenant.id, passing_score: 80, validity_months: 12 },
+      {
+        tenant_id: tenant.id, passing_score: 80, validity_months: 12,
+        cert_signer_name: signerName?.trim() || null,
+        cert_signer_title: signerTitle?.trim() || null,
+      },
       { onConflict: 'tenant_id' }
     );
     if (settingsError) console.warn('Peringatan: gagal membuat tenant_settings:', settingsError.message);
@@ -76,6 +82,7 @@ async function main() {
     console.log('Email login  :', email);
     console.log('Password     :', password);
     console.log('Paket        :', TRIAL_PLAN);
+    if (signerName) console.log('Penanda tangan sertifikat:', signerName, signerTitle ? `— ${signerTitle}` : '');
     console.log('Trial sampai :', new Date(trialEndsAt).toLocaleString('id-ID'));
     console.log('────────────────────────────────────────');
     console.log('Minta klien mengganti password setelah login pertama.\n');
