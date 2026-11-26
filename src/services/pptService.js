@@ -1,8 +1,12 @@
-const CloudConvert = require('cloudconvert');
-const https = require('https');
+const { exec } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { promisify } = require('util');
 const { v4: uuidv4 } = require('uuid');
 const { supabaseAdmin } = require('../config/database');
 
+const execAsync = promisify(exec);
 const SLIDES_BUCKET = 'slides';
 
 async function ensureSlidesBucket() {
@@ -13,94 +17,86 @@ async function ensureSlidesBucket() {
   }
 }
 
-function downloadBuffer(url) {
-  return new Promise((resolve, reject) => {
-    https.get(url, (res) => {
-      const chunks = [];
-      res.on('data', chunk => chunks.push(chunk));
-      res.on('end', () => resolve(Buffer.concat(chunks)));
-      res.on('error', reject);
-    }).on('error', reject);
-  });
-}
-
 async function convertPptxToSlides(fileBuffer) {
-  const cloudConvert = new CloudConvert(process.env.CLOUDCONVERT_API_KEY);
   const id = uuidv4();
-
   await ensureSlidesBucket();
 
-  // Buat job: PPTX → PDF (LibreOffice) → PNG per halaman (ImageMagick)
-  let job = await cloudConvert.jobs.create({
-    tasks: {
-      'upload': {
-        operation: 'import/upload'
-      },
-      'to-pdf': {
-        operation: 'convert',
-        input: 'upload',
-        output_format: 'pdf',
-        engine: 'libreoffice'
-      },
-      'to-png': {
-        operation: 'convert',
-        input: 'to-pdf',
-        output_format: 'png',
-        engine: 'imagemagick',
-        pixel_density: 150,
-        fit: 'max',
-        width: 1280,
-        height: 960
-      },
-      'export': {
-        operation: 'export/url',
-        input: 'to-png'
-      }
+  // Buat direktori sementara untuk proses konversi
+  const tempDir = path.join(os.tmpdir(), `ppt-${id}`);
+  await fs.promises.mkdir(tempDir, { recursive: true });
+
+  const inputPptxPath = path.join(tempDir, 'presentation.pptx');
+  await fs.promises.writeFile(inputPptxPath, fileBuffer);
+
+  try {
+    // 1. Konversi PPTX ke PDF menggunakan LibreOffice headless
+    // Gunakan user installation terpisah di /tmp agar LibreOffice aman berjalan di container
+    const libreOfficeHome = '/tmp/libreoffice-home';
+    const libreOfficeCmd = `libreoffice --headless -env:UserInstallation=file://${libreOfficeHome} --convert-to pdf "${inputPptxPath}" --outdir "${tempDir}"`;
+    
+    await execAsync(libreOfficeCmd, { timeout: 120000 });
+
+    const pdfPath = path.join(tempDir, 'presentation.pdf');
+    if (!fs.existsSync(pdfPath)) {
+      throw new Error('LibreOffice gagal menghasilkan file PDF dari presentasi.');
     }
-  });
 
-  // Upload file PPTX ke CloudConvert
-  const uploadTask = job.tasks.find(t => t.name === 'upload');
-  await cloudConvert.tasks.upload(uploadTask, fileBuffer, 'presentation.pptx');
+    // 2. Ekstrak setiap halaman PDF menjadi PNG menggunakan pdftoppm (resolusi 150 DPI)
+    const slidePrefix = path.join(tempDir, 'slide');
+    const pdftoppmCmd = `pdftoppm -png -r 150 "${pdfPath}" "${slidePrefix}"`;
+    await execAsync(pdftoppmCmd, { timeout: 120000 });
 
-  // Tunggu sampai semua task selesai (timeout 3 menit)
-  job = await cloudConvert.jobs.wait(job.id);
+    // 3. Baca semua file slide yang dihasilkan
+    const dirFiles = await fs.promises.readdir(tempDir);
+    const pngFiles = dirFiles
+      .filter(f => f.startsWith('slide-') && f.endsWith('.png'))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 
-  // Ambil hasil export
-  const exportTask = job.tasks.find(t => t.name === 'export' && t.status === 'finished');
-  if (!exportTask?.result?.files?.length) {
-    throw new Error('Konversi CloudConvert selesai tapi tidak ada file PNG yang dihasilkan.');
+    if (pngFiles.length === 0) {
+      throw new Error('Tidak ada slide PNG yang dihasilkan dari konversi.');
+    }
+
+    // 4. Upload setiap PNG ke Supabase storage bucket 'slides'
+    const slideUrls = [];
+    for (let i = 0; i < pngFiles.length; i++) {
+      const filePath = path.join(tempDir, pngFiles[i]);
+      const fileContent = await fs.promises.readFile(filePath);
+      const supabasePath = `${id}/slide-${i + 1}.png`;
+
+      const { error } = await supabaseAdmin.storage
+        .from(SLIDES_BUCKET)
+        .upload(supabasePath, fileContent, {
+          contentType: 'image/png',
+          cacheControl: '3600',
+          upsert: false
+        });
+
+      if (error) {
+        throw new Error(`Upload slide ${i + 1} ke Supabase gagal: ${error.message}`);
+      }
+
+      const { data: urlData } = supabaseAdmin.storage
+        .from(SLIDES_BUCKET)
+        .getPublicUrl(supabasePath);
+
+      slideUrls.push(urlData.publicUrl);
+    }
+
+    return {
+      id,
+      slideCount: slideUrls.length,
+      slideUrls
+    };
+  } finally {
+    // Bersihkan file sementara
+    try {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    } catch (cleanupErr) {
+      console.warn('Gagal membersihkan tempDir:', cleanupErr.message);
+    }
   }
-
-  // Urutkan file slide berdasarkan nama (kronologis)
-  const files = [...exportTask.result.files].sort((a, b) =>
-    a.filename.localeCompare(b.filename, undefined, { numeric: true, sensitivity: 'base' })
-  );
-
-  // Download setiap PNG dan upload ke Supabase bucket 'slides'
-  const slideUrls = [];
-  for (let i = 0; i < files.length; i++) {
-    const buffer = await downloadBuffer(files[i].url);
-    const supabasePath = `${id}/slide-${i + 1}.png`;
-
-    const { error } = await supabaseAdmin.storage
-      .from(SLIDES_BUCKET)
-      .upload(supabasePath, buffer, {
-        contentType: 'image/png',
-        cacheControl: '3600',
-        upsert: false
-      });
-
-    if (error) throw new Error(`Upload slide ${i + 1} ke Supabase gagal: ${error.message}`);
-
-    const { data: urlData } = supabaseAdmin.storage
-      .from(SLIDES_BUCKET)
-      .getPublicUrl(supabasePath);
-
-    slideUrls.push(urlData.publicUrl);
-  }
-
-  return { id, slideUrls, slideCount: slideUrls.length };
 }
 
-module.exports = { convertPptxToSlides };
+module.exports = {
+  convertPptxToSlides
+};
